@@ -1,0 +1,88 @@
+// clicks.cby -- the metronome: a bar of clicks made as a WAV file, which
+// the sound library loops exactly (the sound card's time, not a timer's).
+// (CabTune's, as CabTune makes them.)
+
+use math
+use bytes
+use files
+
+const double PI = 3.14159265358979
+const int RATE = 48000
+
+// ---- the metronome's bar: its clicks, as a WAV file, played round and
+// round (the sound library loops it exactly: no timer's wobble). Beats
+// beats at Bpm, each split in Split (1: crotchets; 2: quavers; 3:
+// triplets; 4: semiquavers); the first beat higher (Accent), the splits
+// quieter. Sound: "click", "wood" or "beep".
+
+// one click into Pcm (16-bit, at RATE), at frame At
+void add_click list int &Pcm, long At, double Hz, double Loud, const str &Sound {
+	long Long = (long)RATE * (Sound == "beep" ? 60 : 25) / 1000
+	for I in Long {
+		long F = At + I
+		if F >= Pcm.length {
+			break
+		}
+		double T = (double)I / (double)RATE
+		double Fall = Sound == "beep" ? (I < Long - 240 ? 1.0 : (double)(Long - I) / 240.0) : exp(-T * (Sound == "wood" ? 260.0 : 160.0))
+		double V = sin 2.0 * PI * Hz * T
+		if Sound == "wood" {
+			// (a hollow knock: its overtone, and a tap at its start)
+			V = 0.6 * V + 0.4 * sin(2.0 * PI * Hz * 2.76 * T)
+			if I < 48 {
+				V += 0.5 * (1.0 - (double)I / 48.0)
+			}
+		}
+		long S = (long)Pcm[F] + (long)(V * Fall * Loud * 30000.0)
+		Pcm[F] = (int)(S > 32767 ? 32767 : (S < -32768 ? -32768 : S))
+	}
+}
+
+// the bar's frames, how long a beat is
+long beat_frames int Bpm {
+	return (long)((double)RATE * 60.0 / (double)Bpm + 0.5)
+}
+
+// the bar made, and saved as a WAV file at Path: true if it was
+bool make_bar const str &Path, int Bpm, int Beats, int Split, bool Accent, const str &Sound {
+	long Beat = beat_frames Bpm
+	long Frames = Beat * (long)Beats
+	list int Pcm
+	for I in Frames {
+		Pcm.add 0
+	}
+	double High = Sound == "beep" ? 1760.0 : (Sound == "wood" ? 1250.0 : 2000.0)
+	double Low = Sound == "beep" ? 880.0 : (Sound == "wood" ? 900.0 : 1400.0)
+	for B in Beats {
+		long At = Beat * (long)B
+		bool First = B == 0 && Accent && Beats > 1
+		add_click Pcm, At, First ? High : Low, First ? 1.0 : 0.75, Sound
+		for S in 1 to Split - 1 {
+			add_click Pcm, At + Beat * (long)S / (long)Split, Low * 0.8, 0.4, Sound
+		}
+	}
+	bytes Out
+	add_text Out, "RIFF"
+	Out.add_int 36 + Frames * 2
+	add_text Out, "WAVEfmt "
+	Out.add_int 16
+	Out.add_short 1          // PCM
+	Out.add_short 1          // one channel
+	Out.add_int RATE
+	Out.add_int RATE * 2
+	Out.add_short 2
+	Out.add_short 16
+	add_text Out, "data"
+	Out.add_int Frames * 2
+	for V in Pcm {
+		Out.add_short V
+	}
+	files.write_bytes Path, Out
+	return files.exists Path
+}
+
+void add_text bytes &Out, const str &Text {
+	for I in Text.length {
+		Out.add (int)Text[I]
+	}
+}

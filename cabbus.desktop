@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=CabBus
+GenericName=Music studio
+Comment=Record, write and mix music: tracks, a mixer, a piano roll
+Exec=cabbus %f
+Icon=cabbus
+Terminal=false
+Categories=AudioVideo;Audio;Music;Sequencer;Recorder;
+MimeType=audio/midi;audio/x-midi;
+StartupWMClass=cabbus

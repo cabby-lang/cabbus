@@ -1,0 +1,19 @@
+// make_song.cby -- a MIDI file of two parts (a piano's tune, a bass's
+// line), as MuseScore exports one: for CabBus's tests to read.
+use sound
+
+int main int Argc, str Argv[] {
+	sound.part Tune
+	Tune.set_instrument "piano"
+	Tune.notes "C5 D5 E5 F5 G5:2 G5:2", 1
+	sound.part Bass
+	Bass.set_instrument "bass"
+	Bass.notes "C3:4 G2:4", 1
+	sound.song Song
+	Song.set_tempo 96
+	Song.set_time_signature 3, 4
+	Song.add Tune
+	Song.add Bass
+	Song.save Argv[1]
+	return 0
+}

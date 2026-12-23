@@ -1,0 +1,237 @@
+// project.cby -- what a CabBus song is: its tempo and time, its tracks
+// (sound recorded, or an instrument's notes), each track's regions along
+// the bars, and how it's mixed; kept as project.json in a folder of its
+// own, with its recordings beside it (audio/). And the notes, as a MIDI
+// song: to play, to read from a file (MuseScore's, say), and to save.
+
+use json
+use files
+use directories
+use sound
+use math
+
+// a note in an instrument's region: its key (MIDI's: 60 is middle C),
+// where it starts in the region and how long it is (in beats), how hard
+struct bus_note {
+	int Key
+	double Beat
+	double Beats
+	double Velocity
+}
+
+// a stretch of a track: from Start (beats from the song's start), Length
+// beats long; a recording's file (audio/...), or notes
+struct region {
+	str Name
+	double Start
+	double Length
+	str File
+	list bus_note Notes
+}
+
+// a track: "audio" (recorded from Input) or "instrument" (notes played
+// with Instrument); its fader (0 to 1), muted, soloed, armed to record
+struct track {
+	str Name
+	str Kind
+	str Instrument
+	str Input
+	double Volume
+	bool Mute
+	bool Solo
+	bool Armed
+	list region Regions
+}
+
+struct project {
+	str Name
+	double Tempo
+	int Top
+	int Bottom
+	double Master
+	bool Click
+	list track Tracks
+}
+
+project project.fresh const str &Name {
+	project P = {.Name = Name.copy, .Tempo = 120.0, .Top = 4, .Bottom = 4, .Master = 0.8, .Click = true}
+	return P
+}
+
+track project.new_track const str &Kind, int Number {
+	track T = {.Kind = Kind.copy, .Volume = 0.8}
+	if Kind == "audio" {
+		T.Name = "Audio " + Number.text
+	} else {
+		T.Name = "Instrument " + Number.text
+		T.Instrument = "piano"
+	}
+	return T
+}
+
+// ---- kept
+
+str project.file const str &Folder {
+	return Folder + "/project.json"
+}
+
+bool project.save const project &P, const str &Folder {
+	directories.make Folder + "/audio"
+	json J = json.from P
+	files.write project.file(Folder), J.pretty + "\n"
+	return files.exists project.file(Folder)
+}
+
+// a project read from its folder (a fresh one if there's none there)
+project project.open const str &Folder, const str &Name {
+	project P = project.fresh Name
+	str F = project.file Folder
+	if files.exists F {
+		json J = json.read files.read(F)
+		J.fill P
+	}
+	return P
+}
+
+// ---- time: beats, bars, seconds
+
+double project.seconds_of const project &P, double Beats {
+	return Beats * 60.0 / P.Tempo
+}
+
+double project.beats_of const project &P, double Seconds {
+	return Seconds * P.Tempo / 60.0
+}
+
+// "3.2": bar 3, beat 2 (both from 1)
+str project.where const project &P, double Beat {
+	int Bar = (int)floor(Beat / (double)P.Top)
+	int In = (int)floor(Beat - (double)(Bar * P.Top))
+	return (Bar + 1).text + "." + (In + 1).text
+}
+
+// where a song ends: its last region's end
+double project.length const project &P {
+	double End = 0.0
+	for T in P.Tracks {
+		for R in T.Regions {
+			if R.Start + R.Length > End {
+				End = R.Start + R.Length
+			}
+		}
+	}
+	return End
+}
+
+// whether a track's heard: not muted, and soloed if any is
+bool project.heard const project &P, int I {
+	bool AnySolo = false
+	for T in P.Tracks {
+		if T.Solo {
+			AnySolo = true
+		}
+	}
+	if P.Tracks[I].Mute {
+		return false
+	}
+	return !AnySolo || P.Tracks[I].Solo
+}
+
+// ---- the notes, as a song
+
+// the instrument tracks heard, from beat From on, as a song to play (or,
+// From 0 and every track, to save as a MIDI file)
+sound.song project.song const project &P, double From, bool All {
+	sound.song S
+	S.set_tempo P.Tempo
+	S.set_time_signature P.Top, P.Bottom
+	for I in P.Tracks.length {
+		if P.Tracks[I].Kind != "instrument" || (!All && !project.heard(P, (int)I)) {
+			continue
+		}
+		sound.part Part
+		Part.set_instrument P.Tracks[I].Instrument
+		double Loud = All ? 1.0 : P.Tracks[I].Volume * P.Master
+		for R in P.Tracks[I].Regions {
+			for N in R.Notes {
+				double At = R.Start + N.Beat
+				if At < From || N.Beat >= R.Length {
+					continue
+				}
+				Part.Notes.add sound.note{.Key = (long)N.Key, .Beat = At - From, .Beats = N.Beats, .Volume = N.Velocity * Loud}
+			}
+		}
+		if Part.Notes.length > 0 {
+			S.add Part
+		}
+	}
+	return S
+}
+
+bool project.has_notes const project &P, double From {
+	for T in P.Tracks {
+		if T.Kind != "instrument" {
+			continue
+		}
+		for R in T.Regions {
+			for N in R.Notes {
+				if R.Start + N.Beat >= From {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// a MIDI file's parts, as instrument tracks (a region each, from the start)
+int project.import_midi project &P, const str &Path {
+	sound.song S = sound.read_song Path
+	if P.Tracks.length == 0 {
+		P.Tempo = S.tempo
+		str Sig = S.time_signature
+		list str Parts = Sig.split "/"
+		if Parts.length == 2 {
+			P.Top = Parts[0].to_int
+			P.Bottom = Parts[1].to_int
+		}
+	}
+	int Made = 0
+	for Part in S.Parts {
+		if Part.Notes.length == 0 {
+			continue
+		}
+		track T = project.new_track "instrument", (int)P.Tracks.length + 1
+		T.Instrument = Part.instrument
+		T.Name = project.nice_name Part.instrument
+		double End = 0.0
+		region R = {.Name = T.Name.copy}
+		for N in Part.Notes {
+			R.Notes.add bus_note{.Key = (int)N.Key, .Beat = N.Beat, .Beats = N.Beats, .Velocity = N.Volume}
+			if N.Beat + N.Beats > End {
+				End = N.Beat + N.Beats
+			}
+		}
+		// (its length: whole bars)
+		double Bar = (double)P.Top
+		R.Length = ceil(End / Bar) * Bar
+		T.Regions.add R
+		P.Tracks.add T
+		Made++
+	}
+	return Made
+}
+
+// "electric piano" as a track's name: "Electric piano"
+str project.nice_name const str &Instrument {
+	if Instrument.length == 0 {
+		return "Instrument"
+	}
+	return Instrument[0 to 0].upper + Instrument[1 to]
+}
+
+// the instruments a track can be played with
+list str project.instruments {
+	list str All = {"piano", "electric piano", "organ", "harpsichord", "vibraphone", "marimba", "guitar", "steel guitar", "electric guitar", "distortion guitar", "bass", "electric bass", "violin", "cello", "strings", "harp", "flute", "clarinet", "saxophone", "trumpet", "trombone", "french horn", "brass", "choir", "drums"}
+	return All
+}
