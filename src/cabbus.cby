@@ -29,7 +29,7 @@ use directories
 use shell
 use math
 use time
-use local look
+use look
 use local project
 use local clicks
 
