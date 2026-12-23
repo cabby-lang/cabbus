@@ -1,0 +1,1121 @@
+// cabbus.cby -- CabBus: a music studio in Cabby (MusicBus, again, in the
+// suite's own language): tracks of sound recorded from a microphone or an
+// audio interface, and of an instrument's notes, played from a MIDI
+// keyboard or put in on the piano roll, along the bars; a mixer; a
+// metronome; MIDI files read (MuseScore's) and written.
+//
+//	cabbus [FOLDER | SONG.mid]   a song's folder (made if it isn't there:
+//	                             ~/Music/CabBus/Untitled to begin with), or
+//	                             a MIDI file read into a new one
+//
+//	Space           play, or stop
+//	R               record (the armed tracks), or stop
+//	Home            back to the start
+//	Tab             the tracks, the mixer, the piano roll
+//	Ctrl+S          saved (it's saved as it closes too)
+//	K               the metronome on or off
+//	Delete          the region picked (or, on the piano roll, the note)
+//	Up, Down        on the piano roll, the note picked a half step higher or lower
+//	Left, Right     ...and a step earlier or later (Shift: shorter, longer)
+//
+// Playing: the instrument tracks are one MIDI song, from where it starts;
+// each recording's a sound file, started as the playhead reaches it. The
+// metronome is a bar of clicks looped by the sound library.
+
+use gui
+use sound
+use files
+use directories
+use shell
+use math
+use time
+use local look
+use local project
+use local clicks
+
+const int TOP = 60             // the transport's card
+const int HEADS = 230          // the tracks' heads
+const int ROW = 72             // a track's height
+const int RULER = 30           // the bars along the top
+const double BEAT_W = 28.0     // a beat's width, on the tracks
+const int STRIP = 120          // a mixer's strip
+const int KEYS = 56            // the piano roll's keys
+const int KEY_H = 14           // a key's height
+const double ROLL_BEAT = 60.0  // a beat's width, on the piano roll
+
+struct zone {
+	double X
+	double Y
+	double W
+	double H
+	str What
+	int N
+}
+
+object studio : gui.window {
+	gui.canvas C
+	list zone Zones
+	project Song
+	str Folder
+	str View = "tracks"           // "mixer", "roll"
+	int Picked = -1               // the track picked
+	int PickedRegion = -1         // (and its region)
+	int PickedNote = -1           // on the piano roll
+	double Position               // the playhead, in beats
+	bool Playing
+	bool Recording
+	double PlayFrom
+	long PlayAt
+	list sound.track Sounds       // recordings playing
+	list bool Started             // (each region of the audio tracks: started this time)
+	list str StartedKeys
+	sound.track Click
+	bool ClickOn
+	int ClickMade
+	sound.recording Take
+	bool Taking
+	int TakeTrack = -1
+	double TakeFrom
+	sound.keyboard Keys
+	bool HasKeys
+	list bus_note Played          // notes coming in from the keyboard, as they're held
+	list double PlayedAt
+	int RollTop = 72              // the piano roll's top key
+	double ScrollBeats            // the tracks scrolled along
+	double RollScroll
+	bool Tells
+	str Said                      // something to say, at the foot
+	str Reading                   // a MIDI file it was started with, read as it opens
+
+	void build {
+		set_title "CabBus"
+		set_size 1280, 800
+		set_background "transparent"
+		if !look.cards {
+			set_margin 0
+		}
+		Tells = shell.has "CABBUS_TELL"
+		C = add_canvas 0, 0
+		C.on_draw draw
+		C.on_click clicked
+		C.on_wheel wheeled
+		C.on_pan panned
+		C.set_description "CabBus: tracks, a mixer and a piano roll"
+		on_key typed
+		every time.milliseconds(15), tick
+		if Reading.length > 0 {
+			str Path = Reading.copy
+			import_file Path
+		}
+		// a MIDI keyboard, if one's plugged in: played through the armed
+		// instrument track, and recorded
+		if sound.midi_inputs.length > 0 {
+			Keys = sound.open_keyboard
+			HasKeys = true
+			Keys.on_note keyed_note
+			armed_through
+		}
+		retitle
+	}
+
+	void retitle {
+		set_title "CabBus: " + Song.Name
+	}
+
+	void tell const str &What {
+		if Tells {
+			println What
+		}
+	}
+
+	void closing {
+		stop
+		save
+	}
+
+	void save {
+		if project.save Song, Folder {
+			Said = "Saved in " + Folder
+			tell "saved " + Song.Tracks.length.text + " tracks"
+		} else {
+			Said = "Couldn't save it in " + Folder
+		}
+		C.redraw
+	}
+
+	// ---- tracks
+
+	void add_track const str &Kind {
+		int N = 1
+		for T in Song.Tracks {
+			if T.Kind == Kind {
+				N++
+			}
+		}
+		Song.Tracks.add project.new_track(Kind, N)
+		Picked = (int)Song.Tracks.length - 1
+		PickedRegion = -1
+		tell "track " + Song.Tracks[Picked].Name
+		C.redraw
+	}
+
+	void remove_track {
+		if Picked < 0 || Picked >= Song.Tracks.length {
+			return
+		}
+		Song.Tracks.remove_at Picked
+		Picked = Picked >= Song.Tracks.length ? (int)Song.Tracks.length - 1 : Picked
+		PickedRegion = -1
+		C.redraw
+	}
+
+	// an empty region of notes, a bar or more, where the click was
+	void add_region int T, double Beat {
+		double Bar = (double)Song.Top
+		double Start = floor(Beat / Bar) * Bar
+		region R = {.Name = Song.Tracks[T].Name.copy, .Start = Start, .Length = Bar * 4.0}
+		Song.Tracks[T].Regions.add R
+		Picked = T
+		PickedRegion = (int)Song.Tracks[T].Regions.length - 1
+		tell "region at " + project.where(Song, Start)
+	}
+
+	// the armed instrument track's instrument: what the keyboard plays through
+	void armed_through {
+		if !HasKeys {
+			return
+		}
+		for T in Song.Tracks {
+			if T.Kind == "instrument" && T.Armed {
+				Keys.play_through T.Instrument
+				return
+			}
+		}
+		Keys.play_through Song.Tracks.length > 0 && Picked >= 0 && Song.Tracks[Picked].Kind == "instrument" ? Song.Tracks[Picked].Instrument : "piano"
+	}
+
+	// ---- playing
+
+	void play {
+		if Playing {
+			return
+		}
+		Playing = true
+		PlayFrom = Position
+		PlayAt = gui.now_ms
+		Started.clear
+		StartedKeys.clear
+		Sounds.clear
+		if project.has_notes Song, PlayFrom {
+			sound.song S = project.song Song, PlayFrom, false
+			S.play
+		}
+		start_click
+		start_regions
+		tell "playing from " + project.where(Song, PlayFrom)
+		C.redraw
+	}
+
+	void stop {
+		if Taking {
+			finish_take
+		}
+		if !Playing {
+			return
+		}
+		Playing = false
+		Recording = false
+		sound.stop_midi
+		for S in Sounds {
+			S.stop
+		}
+		Sounds.clear
+		if ClickOn {
+			Click.stop
+			ClickOn = false
+		}
+		tell "stopped at " + project.where(Song, Position)
+		C.redraw
+	}
+
+	// the metronome's bar, looped, from where in the bar it's starting
+	void start_click {
+		if !Song.Click {
+			return
+		}
+		ClickMade++
+		str Path = directories.save_folder("cabbus") + "/click-" + (ClickMade % 2).text + ".wav"
+		int Bpm = (int)(Song.Tempo + 0.5)
+		if !make_bar(Path, Bpm < 20 ? 20 : Bpm, Song.Top, 1, true, "click") {
+			return
+		}
+		Click = sound.load Path
+		Click.set_looping true
+		double Bar = (double)Song.Top
+		double Into = Position - floor(Position / Bar) * Bar
+		Click.move_to project.seconds_of(Song, Into)
+		Click.play
+		ClickOn = true
+	}
+
+	// recordings under the playhead started; those after, as it gets to them
+	void start_regions {
+		for I in Song.Tracks.length {
+			if Song.Tracks[I].Kind != "audio" || !project.heard(Song, (int)I) {
+				continue
+			}
+			for J in Song.Tracks[I].Regions.length {
+				region R = Song.Tracks[I].Regions[J].copy
+				str Key = I.text + "/" + J.text
+				if R.File.length == 0 || StartedKeys.contains(Key) {
+					continue
+				}
+				if R.Start <= Position && Position < R.Start + R.Length {
+					str Path = Folder + "/" + R.File
+					if !files.exists(Path) {
+						continue
+					}
+					sound.track S = sound.load Path
+					S.set_volume Song.Tracks[I].Volume * Song.Master
+					S.move_to project.seconds_of(Song, Position - R.Start)
+					S.play
+					Sounds.add S
+					StartedKeys.add Key
+				}
+			}
+		}
+	}
+
+	// ---- recording
+
+	int armed_audio {
+		for I in Song.Tracks.length {
+			if Song.Tracks[I].Kind == "audio" && Song.Tracks[I].Armed {
+				return (int)I
+			}
+		}
+		return -1
+	}
+
+	bool any_armed {
+		for T in Song.Tracks {
+			if T.Armed {
+				return true
+			}
+		}
+		return false
+	}
+
+	void record {
+		if Recording {
+			stop
+			return
+		}
+		if !any_armed {
+			Said = "Arm a track first: its R"
+			C.redraw
+			return
+		}
+		int A = armed_audio
+		if A >= 0 {
+			Take = Song.Tracks[A].Input.length > 0 ? sound.record_from(Song.Tracks[A].Input) : sound.record
+			Taking = true
+			TakeTrack = A
+			TakeFrom = Position
+		}
+		Played.clear
+		PlayedAt.clear
+		Recording = true
+		tell "recording from " + project.where(Song, Position)
+		play
+	}
+
+	// the take, kept: its file, and a region where it was recorded
+	void finish_take {
+		Taking = false
+		Take.stop
+		directories.make Folder + "/audio"
+		int N = 1
+		while files.exists Folder + "/audio/take-" + N.text + ".wav" {
+			N++
+		}
+		str File = "audio/take-" + N.text + ".wav"
+		Take.save Folder + "/" + File
+		double Length = project.beats_of Song, Take.seconds
+		if TakeTrack >= 0 && TakeTrack < Song.Tracks.length && Length > 0.0 {
+			region R = {.Name = "Take " + N.text, .Start = TakeFrom, .Length = Length, .File = File}
+			Song.Tracks[TakeTrack].Regions.add R
+			tell "take " + N.text + " " + (Length > 0.5).text
+		}
+	}
+
+	// a key on the keyboard: kept as a note while recording
+	void keyed_note {
+		if !Recording {
+			return
+		}
+		int T = -1
+		for I in Song.Tracks.length {
+			if Song.Tracks[I].Kind == "instrument" && Song.Tracks[I].Armed {
+				T = (int)I
+			}
+		}
+		if T < 0 {
+			return
+		}
+		if Keys.pressed {
+			Played.add bus_note{.Key = Keys.key, .Beat = Position, .Velocity = (double)Keys.velocity / 127.0}
+			PlayedAt.add Position
+			return
+		}
+		for I in Played.length {
+			if Played[I].Key == Keys.key && Played[I].Beats == 0.0 {
+				bus_note N = Played[I].copy
+				N.Beats = Position - N.Beat > 0.05 ? Position - N.Beat : 0.25
+				put_note T, N
+				Played[I].Beats = -1.0
+			}
+		}
+	}
+
+	// a note recorded, into the track's region there (made if there's none)
+	void put_note int T, const bus_note &N {
+		int R = -1
+		for J in Song.Tracks[T].Regions.length {
+			region Has = Song.Tracks[T].Regions[J].copy
+			if Has.Start <= N.Beat && N.Beat < Has.Start + Has.Length {
+				R = (int)J
+			}
+		}
+		if R < 0 {
+			add_region T, N.Beat
+			R = (int)Song.Tracks[T].Regions.length - 1
+		}
+		bus_note In = N.copy
+		In.Beat = N.Beat - Song.Tracks[T].Regions[R].Start
+		Song.Tracks[T].Regions[R].Notes.add In
+		// (a region grows to hold what's played past its end)
+		double End = In.Beat + In.Beats
+		double Bar = (double)Song.Top
+		while Song.Tracks[T].Regions[R].Length < End {
+			Song.Tracks[T].Regions[R].Length += Bar
+		}
+	}
+
+	// ---- time
+
+	void tick {
+		if !Playing {
+			return
+		}
+		long Now = gui.now_ms
+		Position = PlayFrom + project.beats_of(Song, (double)(Now - PlayAt) / 1000.0)
+		start_regions
+		// (the end: stopped, once nothing's left and it isn't recording)
+		if !Recording && Position > project.length(Song) + 1.0 {
+			stop
+		}
+		C.redraw
+	}
+
+	// ---- drawing
+
+	void zone_add double X, double Y, double W, double H, const str &What, int N {
+		Zones.add zone{.X = X, .Y = Y, .W = W, .H = H, .What = What.copy, .N = N}
+	}
+
+	str track_color int I {
+		list str Colors = {"#89b4fa", "#a6e3a1", "#f9e2af", "#fab387", "#cba6f7", "#94e2d5", "#f38ba8", "#74c7ec"}
+		return Colors[I % Colors.length].copy
+	}
+
+	void draw {
+		Zones.clear
+		C.fill_with look.window_fill
+		double W = (double)C.width
+		double H = (double)C.height
+		double G = look.gap
+		draw_transport W
+		double Y = (double)TOP + G
+		if View == "mixer" {
+			draw_mixer 0.0, Y, W, H - Y
+		} else if View == "roll" {
+			draw_roll 0.0, Y, W, H - Y
+		} else {
+			draw_tracks 0.0, Y, W, H - Y
+		}
+	}
+
+	// a button with a sign: lit when On
+	void sign_button double X, double Y, double W, const str &Sign, const str &What, int N, bool On, const str &Lit {
+		C.set_color On ? Lit : FIELD
+		C.fill_round_rectangle X, Y, W, 36.0, look.control_radius
+		C.set_font "Sans Bold 14"
+		C.set_color On ? ON_ACCENT : TEXT
+		look.write_centered C, X + W / 2.0, Y + 9.0, Sign
+		zone_add X, Y, W, 36.0, What, N
+	}
+
+	double chip double X, double Y, const str &Words, const str &What, int N, bool On {
+		C.set_font "Sans 13"
+		double Wd = C.text_width(Words) + 24.0
+		C.set_color On ? ACCENT : FIELD
+		C.fill_round_rectangle X, Y, Wd, 36.0, look.control_radius
+		C.set_color On ? ON_ACCENT : TEXT
+		C.write X + 12.0, Y + 9.0, Words
+		zone_add X, Y, Wd, 36.0, What, N
+		return Wd
+	}
+
+	void draw_transport double W {
+		look.card_at C, 0.0, 0.0, W, (double)TOP
+		double Y = 12.0
+		double X = 12.0
+		sign_button X, Y, 44.0, "", "start", 0, false, ACCENT
+		look.icon C, "previous", X + 10.0, Y + 6.0, 24.0, TEXT
+		X += 50.0
+		sign_button X, Y, 56.0, Playing ? "■" : "▶", "play", 0, Playing, GOOD
+		X += 62.0
+		sign_button X, Y, 44.0, "●", "record", 0, Recording, DANGER
+		X += 56.0
+		// where: bar.beat, and the time
+		C.set_font "Mono Bold 18"
+		C.set_color TEXT
+		C.write X, Y + 7.0, project.where(Song, Position)
+		X += 74.0
+		C.set_font "Mono 13"
+		C.set_color SUBTEXT
+		double Secs = project.seconds_of Song, Position
+		int Min = (int)(Secs / 60.0)
+		int Sec = (int)Secs - Min * 60
+		C.write X, Y + 10.0, Min.text + ":" + (Sec < 10 ? "0" : "") + Sec.text
+		X += 58.0
+		// tempo, time, the metronome
+		sign_button X, Y, 30.0, "−", "slower", 0, false, ACCENT
+		X += 34.0
+		X += chip(X, Y, ((int)(Song.Tempo + 0.5)).text + " bpm", "", 0, false) + 4.0
+		sign_button X, Y, 30.0, "+", "faster", 0, false, ACCENT
+		X += 40.0
+		X += chip(X, Y, Song.Top.text + "/" + Song.Bottom.text, "time", 0, false) + 8.0
+		X += chip(X, Y, "Click", "click", 0, Song.Click) + 8.0
+		// the views, on the right
+		list str Names = {"Tracks", "Mixer", "Piano roll"}
+		list str Keys = {"tracks", "mixer", "roll"}
+		double R = W - 12.0
+		for I in 3 {
+			C.set_font "Sans 13"
+			long K = 2 - I
+			double Cw = C.text_width(Names[K]) + 24.0
+			R -= Cw
+			chip R, Y, Names[K], "view", (int)K, View == Keys[K]
+			R -= 6.0
+		}
+		if Said.length > 0 && X < R - 40.0 {
+			C.set_font "Sans 12"
+			C.set_color SUBTEXT
+			C.write X + 8.0, Y + 11.0, look.fitted(C, Said, R - X - 16.0)
+		}
+	}
+
+	// ---- the tracks: their heads, and their regions along the bars
+
+	double beat_x double X0, double Beat {
+		return X0 + (Beat - ScrollBeats) * BEAT_W
+	}
+
+	void draw_tracks double X, double Y, double W, double H {
+		double G = look.gap
+		look.card_at C, X, Y, (double)HEADS, H
+		look.card_at C, X + (double)HEADS + G, Y, W - (double)HEADS - G, H
+		double Tx = X + (double)HEADS + G
+		double Tw = W - (double)HEADS - G
+		// the bars along the top
+		C.clip Tx + 1.0, Y + 1.0, Tw - 2.0, H - 2.0
+		double Bar = (double)Song.Top
+		int First = (int)floor(ScrollBeats / Bar)
+		C.set_font "Sans 11"
+		for B in 200 {
+			int Num = First + (int)B
+			double Bx = beat_x Tx + 8.0, (double)Num * Bar
+			if Bx > Tx + Tw {
+				break
+			}
+			C.set_color BORDER
+			C.fill_rectangle Bx, Y + (double)RULER, 1.0, H - (double)RULER
+			C.set_color SUBTEXT
+			C.write Bx + 4.0, Y + 8.0, (Num + 1).text
+		}
+		zone_add Tx, Y, Tw, (double)RULER, "ruler", 0
+		// each track: its head, and its regions
+		for I in Song.Tracks.length {
+			double Ry = Y + (double)RULER + (double)(ROW * (int)I)
+			if Ry > Y + H {
+				break
+			}
+			zone_add Tx, Ry, Tw, (double)ROW, "lane", (int)I
+			for J in Song.Tracks[I].Regions.length {
+				draw_region (int)I, (int)J, Tx + 8.0, Ry
+			}
+			C.set_color BORDER
+			C.fill_rectangle Tx, Ry + (double)ROW - 1.0, Tw, 1.0
+		}
+		// the playhead
+		double Px = beat_x Tx + 8.0, Position
+		C.set_color Recording ? DANGER : WARM
+		C.fill_rectangle Px, Y + 4.0, 2.0, H - 8.0
+		C.unclip
+		// the heads (outside the bars' clip)
+		for I in Song.Tracks.length {
+			double Ry = Y + (double)RULER + (double)(ROW * (int)I)
+			if Ry + (double)ROW > Y + H - 156.0 {
+				break
+			}
+			draw_head (int)I, X, Ry
+		}
+		// under the heads: tracks added, a MIDI file read
+		double By = Y + H - 150.0
+		double Bw = (double)HEADS - 24.0
+		look.button C, X + 12.0, By, Bw, "+ Audio track", FIELD, TEXT
+		zone_add X + 12.0, By, Bw, 32.0, "add audio", 0
+		look.button C, X + 12.0, By + 38.0, Bw, "+ Instrument track", FIELD, TEXT
+		zone_add X + 12.0, By + 38.0, Bw, 32.0, "add instrument", 0
+		look.button C, X + 12.0, By + 76.0, Bw / 2.0 - 3.0, "Read MIDI", FIELD, TEXT
+		zone_add X + 12.0, By + 76.0, Bw / 2.0 - 3.0, 32.0, "import", 0
+		look.button C, X + 15.0 + Bw / 2.0, By + 76.0, Bw / 2.0 - 3.0, "Save MIDI", FIELD, TEXT
+		zone_add X + 15.0 + Bw / 2.0, By + 76.0, Bw / 2.0 - 3.0, 32.0, "export", 0
+		if Song.Tracks.length == 0 {
+			C.set_font "Sans 14"
+			C.set_color SUBTEXT
+			look.write_centered C, Tx + Tw / 2.0, Y + H / 2.0 - 10.0, "Add a track, or read a MIDI file (MuseScore's: File, Export, MIDI)"
+		}
+	}
+
+	void draw_head int I, double X, double Y {
+		bool On = I == Picked
+		if On {
+			C.set_color FIELD
+			C.fill_round_rectangle X + 6.0, Y + 2.0, (double)HEADS - 12.0, (double)ROW - 4.0, look.control_radius
+		}
+		C.set_color track_color(I)
+		C.fill_round_rectangle X + 10.0, Y + 10.0, 4.0, (double)ROW - 20.0, 2.0
+		C.set_font "Sans Bold 13"
+		C.set_color TEXT
+		C.write X + 22.0, Y + 10.0, look.fitted(C, Song.Tracks[I].Name, (double)HEADS - 120.0)
+		C.set_font "Sans 11"
+		C.set_color SUBTEXT
+		str Kind = Song.Tracks[I].Kind == "audio" ? (Song.Tracks[I].Input.length > 0 ? Song.Tracks[I].Input : "Audio: the usual input") : project.nice_name(Song.Tracks[I].Instrument)
+		C.write X + 22.0, Y + 30.0, look.fitted(C, Kind, (double)HEADS - 120.0)
+		zone_add X + 6.0, Y + 2.0, (double)HEADS - 110.0, (double)ROW - 4.0, "pick", I
+		// M S R
+		double Bx = (double)HEADS - 96.0
+		small_button X + Bx, Y + 8.0, "M", "mute", I, Song.Tracks[I].Mute, WARM
+		small_button X + Bx + 28.0, Y + 8.0, "S", "solo", I, Song.Tracks[I].Solo, ACCENT
+		small_button X + Bx + 56.0, Y + 8.0, "R", "arm", I, Song.Tracks[I].Armed, DANGER
+		// its fader, small: a bar to click
+		double Fx = X + 22.0
+		double Fw = (double)HEADS - 44.0
+		C.set_color TRACK
+		C.fill_round_rectangle Fx, Y + 52.0, Fw, 4.0, 2.0
+		C.set_color track_color(I)
+		C.fill_round_rectangle Fx, Y + 52.0, Fw * Song.Tracks[I].Volume, 4.0, 2.0
+		zone_add Fx, Y + 46.0, Fw, 16.0, "volume", I
+	}
+
+	void small_button double X, double Y, const str &Sign, const str &What, int I, bool On, const str &Lit {
+		C.set_color On ? Lit : FIELD
+		C.fill_round_rectangle X, Y, 24.0, 24.0, 6.0
+		C.set_font "Sans Bold 11"
+		C.set_color On ? ON_ACCENT : SUBTEXT
+		look.write_centered C, X + 12.0, Y + 5.0, Sign
+		zone_add X, Y, 24.0, 24.0, What, I
+	}
+
+	void draw_region int I, int J, double X0, double Y {
+		region R = Song.Tracks[I].Regions[J].copy
+		double Rx = beat_x X0, R.Start
+		double Rw = R.Length * BEAT_W
+		str Col = track_color I
+		bool On = I == Picked && J == PickedRegion
+		C.set_color Col + "55"
+		C.fill_round_rectangle Rx, Y + 4.0, Rw - 2.0, (double)ROW - 8.0, 6.0
+		if On {
+			C.set_color Col
+			C.set_line_width 2.0
+			C.round_rectangle Rx + 1.0, Y + 5.0, Rw - 4.0, (double)ROW - 10.0, 6.0
+		}
+		C.set_font "Sans 11"
+		C.set_color TEXT
+		C.write Rx + 6.0, Y + 7.0, look.fitted(C, R.Name, Rw - 12.0)
+		// its notes, small (an instrument's), or a line along it (a recording)
+		C.set_color Col
+		if R.File.length > 0 {
+			C.fill_rectangle Rx + 4.0, Y + (double)ROW / 2.0 + 6.0, Rw - 10.0, 2.0
+		} else {
+			int Low = 127
+			int High = 0
+			for N in R.Notes {
+				Low = N.Key < Low ? N.Key : Low
+				High = N.Key > High ? N.Key : High
+			}
+			double Span = (double)(High - Low + 1)
+			for N in R.Notes {
+				double Ny = Y + (double)ROW - 10.0 - ((double)(N.Key - Low) + 0.5) / Span * ((double)ROW - 34.0)
+				C.fill_rectangle Rx + N.Beat * BEAT_W, Ny, N.Beats * BEAT_W - 1.0 > 2.0 ? N.Beats * BEAT_W - 1.0 : 2.0, 3.0
+			}
+		}
+		zone_add Rx, Y + 4.0, Rw - 2.0, (double)ROW - 8.0, "region", I * 10000 + J
+	}
+
+	// ---- the mixer: a strip each, and the master's
+
+	void draw_mixer double X, double Y, double W, double H {
+		look.card_at C, X, Y, W, H
+		double Sx = X + 12.0
+		for I in Song.Tracks.length {
+			draw_strip Sx, Y + 12.0, H - 24.0, (int)I
+			Sx += (double)STRIP + 8.0
+		}
+		draw_strip X + W - 12.0 - (double)STRIP, Y + 12.0, H - 24.0, -1
+		if Song.Tracks.length == 0 {
+			C.set_font "Sans 14"
+			C.set_color SUBTEXT
+			C.write X + 24.0, Y + 24.0, "No tracks yet: the Tracks view adds them"
+		}
+	}
+
+	void draw_strip double X, double Y, double H, int I {
+		bool Master = I < 0
+		C.set_color FIELD
+		C.fill_round_rectangle X, Y, (double)STRIP, H, look.control_radius
+		C.set_font "Sans Bold 12"
+		C.set_color TEXT
+		str Name = Master ? "Master" : Song.Tracks[I].Name.copy
+		C.write X + 10.0, Y + 10.0, look.fitted(C, Name, (double)STRIP - 20.0)
+		double At = Y + 34.0
+		if !Master {
+			// what it plays with, or records from: click for the next
+			C.set_font "Sans 11"
+			str With = Song.Tracks[I].Kind == "audio" ? (Song.Tracks[I].Input.length > 0 ? Song.Tracks[I].Input : "Usual input") : project.nice_name(Song.Tracks[I].Instrument)
+			C.set_color CARD
+			C.fill_round_rectangle X + 8.0, At, (double)STRIP - 16.0, 26.0, 6.0
+			C.set_color SUBTEXT
+			C.write X + 14.0, At + 6.0, look.fitted(C, With + " ▾", (double)STRIP - 28.0)
+			zone_add X + 8.0, At, (double)STRIP - 16.0, 26.0, Song.Tracks[I].Kind == "audio" ? "next input" : "next instrument", I
+			At += 34.0
+			small_button X + 12.0, At, "M", "mute", I, Song.Tracks[I].Mute, WARM
+			small_button X + 46.0, At, "S", "solo", I, Song.Tracks[I].Solo, ACCENT
+			small_button X + 80.0, At, "R", "arm", I, Song.Tracks[I].Armed, DANGER
+			At += 34.0
+		} else {
+			At += 68.0
+		}
+		// the fader: up and down, its level said under it
+		double Fh = H - (At - Y) - 40.0
+		double Fx = X + (double)STRIP / 2.0 - 3.0
+		double Level = Master ? Song.Master : Song.Tracks[I].Volume
+		C.set_color TRACK
+		C.fill_round_rectangle Fx, At, 6.0, Fh, 3.0
+		C.set_color Master ? ACCENT : track_color(I)
+		C.fill_round_rectangle Fx, At + Fh * (1.0 - Level), 6.0, Fh * Level, 3.0
+		C.set_color TEXT
+		C.fill_round_rectangle Fx - 14.0, At + Fh * (1.0 - Level) - 6.0, 34.0, 12.0, 4.0
+		zone_add X, At - 6.0, (double)STRIP, Fh + 12.0, "fader", I
+		C.set_font "Sans 11"
+		C.set_color SUBTEXT
+		look.write_centered C, X + (double)STRIP / 2.0, At + Fh + 12.0, ((int)(Level * 100.0 + 0.5)).text + "%"
+	}
+
+	// ---- the piano roll: the picked region's notes, keys up the side
+
+	void draw_roll double X, double Y, double W, double H {
+		look.card_at C, X, Y, W, H
+		if Picked < 0 || PickedRegion < 0 || Picked >= Song.Tracks.length || Song.Tracks[Picked].Kind != "instrument" || PickedRegion >= Song.Tracks[Picked].Regions.length {
+			C.set_font "Sans 14"
+			C.set_color SUBTEXT
+			C.write X + 24.0, Y + 24.0, "Pick an instrument track's region (the Tracks view: click its lane to make one)"
+			return
+		}
+		region R = Song.Tracks[Picked].Regions[PickedRegion].copy
+		C.set_font "Sans Bold 13"
+		C.set_color TEXT
+		C.write X + 16.0, Y + 12.0, Song.Tracks[Picked].Name + " · from bar " + project.where(Song, R.Start) + " · " + project.nice_name(Song.Tracks[Picked].Instrument)
+		double Gy = Y + 40.0
+		double Gx = X + (double)KEYS + 12.0
+		double Gw = W - (double)KEYS - 24.0
+		double Gh = H - 52.0
+		int Rows = (int)(Gh / (double)KEY_H)
+		C.clip X + 1.0, Gy, W - 2.0, Gh
+		for K in Rows {
+			int Key = RollTop - (int)K
+			double Ky = Gy + (double)(K * KEY_H)
+			bool Black = Key % 12 == 1 || Key % 12 == 3 || Key % 12 == 6 || Key % 12 == 8 || Key % 12 == 10
+			C.set_color Black ? "#45475a" : "#cdd6f4"
+			C.fill_rectangle X + 12.0, Ky, (double)KEYS - 4.0, (double)KEY_H - 1.0
+			if Key % 12 == 0 {
+				C.set_font "Sans 9"
+				C.set_color "#11111b"
+				C.write X + 16.0, Ky + 1.0, sound.note_name(Key)
+			}
+			C.set_color Black ? CARD : FIELD
+			C.fill_rectangle Gx, Ky, Gw, (double)KEY_H - 1.0
+			zone_add Gx, Ky, Gw, (double)KEY_H, "cell", Key
+		}
+		// the beats, the bars stronger
+		for B in (int)R.Length + 1 {
+			double Bx = Gx + ((double)B - RollScroll) * ROLL_BEAT
+			if Bx > Gx + Gw {
+				break
+			}
+			C.set_color B % Song.Top == 0 ? SUBTEXT : BORDER
+			C.fill_rectangle Bx, Gy, 1.0, Gh
+		}
+		// the notes
+		for N in R.Notes.length {
+			bus_note Each = R.Notes[N].copy
+			int K = RollTop - Each.Key
+			if K < 0 || K >= Rows {
+				continue
+			}
+			double Nx = Gx + (Each.Beat - RollScroll) * ROLL_BEAT
+			double Ny = Gy + (double)(K * KEY_H)
+			bool On = (int)N == PickedNote
+			C.set_color On ? WARM : track_color(Picked)
+			C.fill_round_rectangle Nx + 1.0, Ny + 1.0, Each.Beats * ROLL_BEAT - 2.0, (double)KEY_H - 3.0, 3.0
+			zone_add Nx, Ny, Each.Beats * ROLL_BEAT, (double)KEY_H, "note", (int)N
+		}
+		// the playhead
+		double Px = Gx + (Position - R.Start - RollScroll) * ROLL_BEAT
+		if Px >= Gx && Px <= Gx + Gw {
+			C.set_color WARM
+			C.fill_rectangle Px, Gy, 2.0, Gh
+		}
+		C.unclip
+	}
+
+	// ---- clicks
+
+	int zone_at double X, double Y {
+		for I in Zones.length {
+			long J = Zones.length - 1 - I
+			if X >= Zones[J].X && X < Zones[J].X + Zones[J].W && Y >= Zones[J].Y && Y < Zones[J].Y + Zones[J].H {
+				return (int)J
+			}
+		}
+		return -1
+	}
+
+	void clicked {
+		double X = (double)C.mouse_x
+		double Y = (double)C.mouse_y
+		int Z = zone_at X, Y
+		if Z < 0 {
+			return
+		}
+		zone Hit = Zones[Z].copy
+		act Hit, X, Y
+		C.redraw
+	}
+
+	void act const zone &Hit, double X, double Y {
+		str What = Hit.What.copy
+		int N = Hit.N
+		if What == "start" {
+			stop
+			Position = 0.0
+		} else if What == "play" {
+			if Playing {
+				stop
+			} else {
+				play
+			}
+		} else if What == "record" {
+			record
+		} else if What == "slower" || What == "faster" {
+			Song.Tempo += What == "faster" ? 1.0 : -1.0
+			Song.Tempo = Song.Tempo < 30.0 ? 30.0 : (Song.Tempo > 300.0 ? 300.0 : Song.Tempo)
+		} else if What == "time" {
+			// 4/4, 3/4, 6/8, 2/4, 5/4
+			if Song.Top == 4 {
+				Song.Top = 3
+			} else if Song.Top == 3 {
+				Song.Top = 6
+				Song.Bottom = 8
+			} else if Song.Top == 6 {
+				Song.Top = 2
+				Song.Bottom = 4
+			} else if Song.Top == 2 {
+				Song.Top = 5
+			} else {
+				Song.Top = 4
+				Song.Bottom = 4
+			}
+		} else if What == "click" {
+			Song.Click = !Song.Click
+		} else if What == "view" {
+			list str Keys = {"tracks", "mixer", "roll"}
+			View = Keys[N].copy
+		} else if What == "add audio" {
+			add_track "audio"
+		} else if What == "add instrument" {
+			add_track "instrument"
+		} else if What == "import" {
+			ask_open_file imported
+		} else if What == "export" {
+			export_midi
+		} else if What == "pick" {
+			Picked = N
+			PickedRegion = -1
+			armed_through
+		} else if What == "mute" {
+			Song.Tracks[N].Mute = !Song.Tracks[N].Mute
+		} else if What == "solo" {
+			Song.Tracks[N].Solo = !Song.Tracks[N].Solo
+		} else if What == "arm" {
+			bool Was = Song.Tracks[N].Armed
+			// (one audio track records at a time: the input's one)
+			if Song.Tracks[N].Kind == "audio" {
+				for I in Song.Tracks.length {
+					if Song.Tracks[I].Kind == "audio" {
+						Song.Tracks[I].Armed = false
+					}
+				}
+			}
+			Song.Tracks[N].Armed = !Was
+			armed_through
+		} else if What == "volume" {
+			double F = (X - Hit.X) / Hit.W
+			Song.Tracks[N].Volume = F < 0.0 ? 0.0 : (F > 1.0 ? 1.0 : F)
+		} else if What == "fader" {
+			double F = 1.0 - (Y - Hit.Y - 6.0) / (Hit.H - 12.0)
+			F = F < 0.0 ? 0.0 : (F > 1.0 ? 1.0 : F)
+			if N < 0 {
+				Song.Master = F
+			} else {
+				Song.Tracks[N].Volume = F
+			}
+		} else if What == "next instrument" {
+			list str All = project.instruments
+			int At = 0
+			for I in All.length {
+				if All[I] == Song.Tracks[N].Instrument {
+					At = (int)I + 1
+				}
+			}
+			Song.Tracks[N].Instrument = All[At % All.length].copy
+			armed_through
+		} else if What == "next input" {
+			list str Ins = sound.inputs
+			int At = 0
+			for I in Ins.length {
+				if Ins[I] == Song.Tracks[N].Input {
+					At = (int)I + 1
+				}
+			}
+			Song.Tracks[N].Input = At < Ins.length ? Ins[At].copy : ""
+		} else if What == "ruler" {
+			stop
+			Position = ScrollBeats + (X - Hit.X - 8.0) / BEAT_W
+			Position = Position < 0.0 ? 0.0 : Position
+		} else if What == "lane" {
+			Picked = N
+			PickedRegion = -1
+			double Beat = ScrollBeats + (X - Hit.X - 8.0) / BEAT_W
+			if Song.Tracks[N].Kind == "instrument" && C.clicks == 2 {
+				add_region N, Beat < 0.0 ? 0.0 : Beat
+				View = "roll"
+				RollScroll = 0.0
+			}
+		} else if What == "region" {
+			Picked = N / 10000
+			PickedRegion = N % 10000
+			PickedNote = -1
+			if C.clicks == 2 && Song.Tracks[Picked].Kind == "instrument" {
+				View = "roll"
+				RollScroll = 0.0
+			}
+		} else if What == "cell" {
+			// a note put there, a beat long (snapped to half beats)
+			double Beat = RollScroll + (X - Hit.X) / ROLL_BEAT
+			Beat = floor(Beat * 2.0) / 2.0
+			if Beat < Song.Tracks[Picked].Regions[PickedRegion].Length {
+				Song.Tracks[Picked].Regions[PickedRegion].Notes.add bus_note{.Key = N, .Beat = Beat, .Beats = 1.0, .Velocity = 0.8}
+				PickedNote = (int)Song.Tracks[Picked].Regions[PickedRegion].Notes.length - 1
+				sound.set_instrument Song.Tracks[Picked].Instrument
+				sound.play_note sound.note_name(N), 300
+				tell "note " + sound.note_name(N) + " at " + Beat.text
+			}
+		} else if What == "note" {
+			// picked; picked again, gone
+			if PickedNote == N {
+				Song.Tracks[Picked].Regions[PickedRegion].Notes.remove_at N
+				PickedNote = -1
+				tell "note removed"
+			} else {
+				PickedNote = N
+			}
+		}
+	}
+
+	// a MIDI file read (MuseScore's: File, Export, MIDI): its parts as tracks
+	void imported {
+		str Path = chosen_file
+		import_file Path
+	}
+
+	void import_file const str &Path {
+		int Made = project.import_midi Song, Path
+		Said = Made > 0 ? "Read " + Made.text + " parts from " + Path : "No notes in " + Path
+		tell "imported " + Made.text
+		C.redraw
+	}
+
+	void export_midi {
+		sound.song S = project.song Song, 0.0, true
+		str Path = Folder + "/" + Song.Name + ".mid"
+		S.save Path
+		Said = "Saved as " + Path
+		tell "exported " + files.exists(Path).text
+	}
+
+	void wheeled {
+		double Steps = C.wheel_steps
+		if View == "roll" {
+			if gui.shift_held {
+				RollScroll -= Steps
+				RollScroll = RollScroll < 0.0 ? 0.0 : RollScroll
+			} else {
+				RollTop += Steps > 0.0 ? 2 : -2
+				RollTop = RollTop > 127 ? 127 : (RollTop < 24 ? 24 : RollTop)
+			}
+		} else if View == "tracks" {
+			ScrollBeats -= Steps * 2.0
+			ScrollBeats = ScrollBeats < 0.0 ? 0.0 : ScrollBeats
+		}
+		C.redraw
+	}
+
+	// a finger: along the bars, or up and down the keys
+	void panned {
+		if View == "roll" {
+			RollScroll -= C.pan_dx / ROLL_BEAT
+			RollScroll = RollScroll < 0.0 ? 0.0 : RollScroll
+			RollTop += (int)(C.pan_dy / (double)KEY_H)
+			RollTop = RollTop > 127 ? 127 : (RollTop < 24 ? 24 : RollTop)
+		} else if View == "tracks" {
+			ScrollBeats -= C.pan_dx / BEAT_W
+			ScrollBeats = ScrollBeats < 0.0 ? 0.0 : ScrollBeats
+		}
+		C.redraw
+	}
+
+	// ---- keys
+
+	void typed {
+		str K = key
+		if K == "space" || K == " " {
+			if Playing {
+				stop
+			} else {
+				play
+			}
+		} else if K == "r" {
+			record
+		} else if K == "home" {
+			stop
+			Position = 0.0
+		} else if K == "tab" {
+			View = View == "tracks" ? "mixer" : (View == "mixer" ? "roll" : "tracks")
+		} else if K == "k" {
+			Song.Click = !Song.Click
+		} else if K == "ctrl+s" {
+			save
+		} else if K == "escape" {
+			stop
+		} else if K == "delete" || K == "backspace" {
+			delete_picked
+		} else if View == "roll" && PickedNote >= 0 {
+			nudge K
+		}
+		C.redraw
+	}
+
+	void delete_picked {
+		if View == "roll" && PickedNote >= 0 && Picked >= 0 && PickedRegion >= 0 {
+			Song.Tracks[Picked].Regions[PickedRegion].Notes.remove_at PickedNote
+			PickedNote = -1
+		} else if Picked >= 0 && PickedRegion >= 0 && PickedRegion < Song.Tracks[Picked].Regions.length {
+			Song.Tracks[Picked].Regions.remove_at PickedRegion
+			PickedRegion = -1
+		} else if Picked >= 0 && View == "tracks" {
+			remove_track
+		}
+	}
+
+	// the picked note moved, or made longer or shorter
+	void nudge const str &K {
+		if Picked < 0 || PickedRegion < 0 || PickedNote >= Song.Tracks[Picked].Regions[PickedRegion].Notes.length {
+			return
+		}
+		bus_note N = Song.Tracks[Picked].Regions[PickedRegion].Notes[PickedNote].copy
+		if K == "up" {
+			N.Key = N.Key < 127 ? N.Key + 1 : 127
+		} else if K == "down" {
+			N.Key = N.Key > 0 ? N.Key - 1 : 0
+		} else if K == "left" {
+			N.Beat = N.Beat >= 0.5 ? N.Beat - 0.5 : 0.0
+		} else if K == "right" {
+			N.Beat += 0.5
+		} else if K == "shift+left" {
+			N.Beats = N.Beats > 0.5 ? N.Beats - 0.5 : 0.25
+		} else if K == "shift+right" {
+			N.Beats += 0.5
+		} else {
+			return
+		}
+		Song.Tracks[Picked].Regions[PickedRegion].Notes[PickedNote] = N
+		if K == "up" || K == "down" {
+			sound.set_instrument Song.Tracks[Picked].Instrument
+			sound.play_note sound.note_name(N.Key), 250
+		}
+	}
+}
+
+int main int Argc, str Argv[] {
+	studio S
+	str Given = Argc > 1 ? Argv[1].copy : ""
+	str Midi = ""
+	if Given.lower.ends_with(".mid") || Given.lower.ends_with(".midi") {
+		Midi = Given.copy
+		Given = ""
+	}
+	if Given.length == 0 {
+		str Base = directories.home + "/Music/CabBus"
+		Given = Base + "/Untitled"
+		if Midi.length > 0 {
+			str Stem = Midi.copy
+			long Slash = Stem.length - 1
+			while Slash >= 0 && Stem[Slash] != '/' {
+				Slash--
+			}
+			Stem = Stem[Slash + 1 to]
+			long Dot = Stem.length - 1
+			while Dot > 0 && Stem[Dot] != '.' {
+				Dot--
+			}
+			Given = Base + "/" + (Dot > 0 ? Stem[0 to Dot - 1] : Stem)
+		}
+	}
+	long Last = Given.length - 1
+	while Last > 0 && Given[Last] != '/' {
+		Last--
+	}
+	S.Folder = Given.copy
+	str Name = Given[Last + 1 to]
+	S.Song = project.open Given, Name
+	directories.make Given
+	S.Reading = Midi.copy
+	S.run
+	// (closed: stopped, and saved)
+	S.closing
+	return 0
+}

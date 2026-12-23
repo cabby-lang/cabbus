@@ -1,0 +1,43 @@
+# CabBus: a music studio in Cabby (tracks, a mixer, a piano roll).
+#
+#   make            cabbus, compiled
+#   make check      type- and ownership-check it, and its style
+#   make test       its tests (tests/run.sh): its window run by a script
+#                   with no screen, recording from a file
+#   make install    into $(PREFIX)/bin, with a .desktop file
+#   make uninstall  takes them out again
+#   make apk        cabbus.apk, an Android app (Cabby's android/README.md
+#                   says what that needs)
+#
+# Needs Cabby with fingers (on_pan, #178), and its gui and sound libraries.
+
+CABBY   ?= cabby
+PREFIX  ?= /usr/local
+SOURCES := $(wildcard src/*.cby)
+
+all: cabbus
+
+cabbus: $(SOURCES)
+	$(CABBY) -c src/cabbus.cby -o $@
+
+apk: $(SOURCES)
+	$(CABBY) -c src/cabbus.cby --android --app-name CabBus --app-id org.cabby.cabbus -o cabbus.apk
+
+check:
+	$(CABBY) --check src/cabbus.cby
+	$(CABBY) --style src/cabbus.cby src/project.cby src/clicks.cby
+
+test: cabbus
+	tests/run.sh ./cabbus
+
+install: cabbus
+	install -d $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/share/applications $(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps
+	install -m 755 cabbus $(DESTDIR)$(PREFIX)/bin/cabbus
+	install -m 644 cabbus.desktop $(DESTDIR)$(PREFIX)/share/applications/cabbus.desktop
+	install -m 644 data/cabbus.svg $(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/cabbus.svg
+
+uninstall:
+	rm -f $(DESTDIR)$(PREFIX)/bin/cabbus $(DESTDIR)$(PREFIX)/share/applications/cabbus.desktop \
+		$(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/cabbus.svg
+
+.PHONY: all apk check test install uninstall
