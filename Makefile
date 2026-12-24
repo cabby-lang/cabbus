@@ -34,8 +34,10 @@ test: cabbus
 # Spotlight), made by Cabby's cabby-mac-app; make install on a Mac puts it
 # in /Applications (APPLICATIONS=~/Applications: your own alone)
 APPLICATIONS ?= /Applications
+# (beside the cabby it's built with, if that's Cabby's own folder; else installed)
+CABBY_MAC_APP ?= $(if $(wildcard $(dir $(CABBY))tools/cabby-mac-app),$(dir $(CABBY))tools/cabby-mac-app,cabby-mac-app)
 CabBus.app: cabbus data/cabbus.svg
-	cabby-mac-app CabBus ./cabbus data/cabbus.svg --microphone "To record what you play."
+	$(CABBY_MAC_APP) CabBus ./cabbus data/cabbus.svg --microphone "To record what you play."
 
 install: cabbus
 	install -d $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/share/applications $(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps
