@@ -70,4 +70,13 @@ has "recording from 1.1" "recording, from the start"
 has "take 1 true" "the take: a region"
 [ -s "$SONG/audio/take-1.wav" ] || fail "the take, kept as a WAV file"
 ok "an audio track armed and recorded: its take kept, as a region"
+
+# Record with nothing armed (a new song): an audio track made, armed, and recorded into
+mkdir -p "$WORK/fresh"
+HOME="$WORK/fresh" XDG_CONFIG_HOME="$WORK/fresh/.config" XDG_DATA_HOME="$WORK/fresh/.local/share" \
+	CABBY_SOUND_IN="$HERE/take.wav" CABBY_GUI_SCRIPT="wait 100; key r; pause 900; wait 900; key r; wait 50; $(shot recorded-new) close" \
+	timeout 60 "$EXE" >"$WORK/out" 2>&1 || fail "it ran, recording with nothing armed"
+has "armed Audio 1" "Record with nothing armed: an audio track made and armed"
+has "recording from 1.1" "and recorded into"
+ok "Record with nothing armed: a track made for it, and recorded into"
 echo "all passed"

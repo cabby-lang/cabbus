@@ -312,9 +312,23 @@ object studio : gui.window {
 			return
 		}
 		if !any_armed {
-			Said = "Arm a track first: its R"
-			C.redraw
-			return
+			// (nothing armed: the track picked, if it can record; else the
+			// first audio track; else a new one, armed)
+			int T = Picked >= 0 && Picked < Song.Tracks.length ? Picked : -1
+			if T < 0 {
+				for I in Song.Tracks.length {
+					if Song.Tracks[I].Kind == "audio" && T < 0 {
+						T = (int)I
+					}
+				}
+			}
+			if T < 0 {
+				add_track "audio"
+				T = Picked
+			}
+			Song.Tracks[T].Armed = true
+			Said = "Recording into " + Song.Tracks[T].Name + " (its R is lit: armed)"
+			tell "armed " + Song.Tracks[T].Name
 		}
 		int A = armed_audio
 		if A >= 0 {

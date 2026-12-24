@@ -39,7 +39,7 @@ The wheel, or a finger, scrolls along the bars.
 
 ## Recording
 
-Arm a track with its **R**, then press **●** (or **R**). It plays from the playhead, the metronome counting, and records as it goes. Stop it with **■**, **Space** or **R**.
+Arm a track with its **R**, then press **●** (or **R**). With nothing armed, ● arms the track picked (or the first audio track, or a new one) and records into it. It plays from the playhead, the metronome counting, and records as it goes. Stop it with **■**, **Space** or **R**.
 
 - **An audio track** records from its input (the computer's usual one, or the one chosen in the mixer: your Scarlett). Each take is kept as `audio/take-N.wav` in the song's folder and becomes a region where it was recorded. Recordings are moved earlier by the sound card's own delay, so they line up with what you heard as you played. One audio track records at a time, so arming one disarms the others.
 - **An instrument track** records what's played on a MIDI keyboard, if one's plugged in, into a region there (one is made if there's none, and it grows as you play past its end). The keyboard plays through the armed track's instrument, so you hear it as you play.
