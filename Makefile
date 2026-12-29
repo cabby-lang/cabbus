@@ -59,4 +59,8 @@ uninstall:
 	rm -f $(DESTDIR)$(PREFIX)/bin/cabbus $(DESTDIR)$(PREFIX)/share/applications/cabbus.desktop \
 		$(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/cabbus.svg
 
-.PHONY: all apk check test install uninstall
+.PHONY: all apk check test install uninstall clean
+
+clean:
+	rm -f cabbus cabbus.apk
+	rm -rf shots CabBus.app
