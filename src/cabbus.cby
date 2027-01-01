@@ -87,6 +87,17 @@ object studio : gui.window {
 	str Said                      // something to say, at the foot
 	str Reading                   // a MIDI file it was started with, read as it opens
 
+	// a card's edge: lit on every card while the window has the keys (as
+	// Cabpatch's border would be, round the whole window), plain without
+	str card_edge const {
+		return has_focus ? ACCENT.copy : BORDER.copy
+	}
+
+	// (the keys come or go: its cards drawn again, lit or not)
+	void keys_moved {
+		C.redraw
+	}
+
 	void build {
 		set_title "CabBus"
 		set_size 1280, 800
@@ -116,6 +127,7 @@ object studio : gui.window {
 			armed_through
 		}
 		retitle
+		on_focus keys_moved
 	}
 
 	void retitle {
@@ -486,7 +498,8 @@ object studio : gui.window {
 	}
 
 	void draw_transport double W {
-		look.card_at C, 0.0, 0.0, W, (double)TOP
+		str CardEdge = card_edge
+		look.card_edged C, 0.0, 0.0, W, (double)TOP, CardEdge
 		double Y = 12.0
 		double X = 12.0
 		sign_button X, Y, 44.0, "", "start", 0, false, ACCENT
@@ -542,9 +555,10 @@ object studio : gui.window {
 	}
 
 	void draw_tracks double X, double Y, double W, double H {
+		str CardEdge = card_edge
 		double G = look.gap
-		look.card_at C, X, Y, (double)HEADS, H
-		look.card_at C, X + (double)HEADS + G, Y, W - (double)HEADS - G, H
+		look.card_edged C, X, Y, (double)HEADS, H, CardEdge
+		look.card_edged C, X + (double)HEADS + G, Y, W - (double)HEADS - G, H, CardEdge
 		double Tx = X + (double)HEADS + G
 		double Tw = W - (double)HEADS - G
 		// the bars along the top
@@ -687,7 +701,8 @@ object studio : gui.window {
 	// ---- the mixer: a strip each, and the master's
 
 	void draw_mixer double X, double Y, double W, double H {
-		look.card_at C, X, Y, W, H
+		str CardEdge = card_edge
+		look.card_edged C, X, Y, W, H, CardEdge
 		double Sx = X + 12.0
 		for I in Song.Tracks.length {
 			draw_strip Sx, Y + 12.0, H - 24.0, (int)I
@@ -746,7 +761,8 @@ object studio : gui.window {
 	// ---- the piano roll: the picked region's notes, keys up the side
 
 	void draw_roll double X, double Y, double W, double H {
-		look.card_at C, X, Y, W, H
+		str CardEdge = card_edge
+		look.card_edged C, X, Y, W, H, CardEdge
 		if Picked < 0 || PickedRegion < 0 || Picked >= Song.Tracks.length || Song.Tracks[Picked].Kind != "instrument" || PickedRegion >= Song.Tracks[Picked].Regions.length {
 			C.set_font "Sans 14"
 			C.set_color SUBTEXT
